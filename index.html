@@ -3711,6 +3711,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
     daily: {},         // AAAA-MM-JJ -> résultat du défi quotidien
     situations: {},    // id -> meilleur résultat
     dykSeen: {},       // « Le saviez-vous » déjà approfondis
+    multi: { games: {} }, // jeu à plusieurs : code de partie -> scores collés (classement)
     settings: { accentEn: "en-GB", accentEs: "es-ES", rate: 1, theme: "auto" }
   });
   function freshLang() { return { level: null, placed: null, exams: [], byType: {}, last: 0 }; }
@@ -4199,6 +4200,149 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
 
   W.WKA.features = { Dict, Gloss, DYK, dyk, wotd, DAILY_PLAN, dailyConfig, gaps, isoState, continentPaths, compare, ORG_KEYS, situationQuestions, docStats, dayIndex };
 })(typeof window !== "undefined" ? window : globalThis);
+
+/* World Knowledge Academy — Jeu à plusieurs sans serveur (couche LOGIQUE)
+ * Un code de partie (ex. GEO-7K2M9Q) contient le domaine, la difficulté, le nombre de questions, le chronomètre et une graine.
+ * Chaque appareil qui saisit ce code tire exactement les mêmes questions, dans le même ordre, sans aucun serveur :
+ * le tirage se fait avec un profil vierge (ni historique, ni niveau personnel) et le hasard reproductible de la graine.
+ * En fin de partie, chaque joueur obtient un code de score à partager ; les codes collés forment le classement.
+ */
+(function (W) {
+  const U = W.WKA.util, E = W.WKA.engine, Store = W.WKA.Store;
+
+  // Alphabet sans caractères ambigus (pas de 0, 1, I ni O) : 32 symboles = 5 bits chacun.
+  const ALPHA = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const DOMAINS = [
+    { p: "MIX", name: "Culture générale mixte", cats: E.KNOW.slice() },
+    { p: "GEO", name: "Géographie", cats: ["geo"] },
+    { p: "POL", name: "Politique et géopolitique", cats: ["pol"] },
+    { p: "HIS", name: "Histoire", cats: ["hist"] },
+    { p: "ECO", name: "Économie et finance", cats: ["eco"] },
+    { p: "SCI", name: "Sciences et technologies", cats: ["sci"] },
+    { p: "CUL", name: "Cultures et sociétés", cats: ["cult"] },
+    { p: "ENV", name: "Environnement et monde", cats: ["env"] },
+    { p: "PRA", name: "Vie pratique", cats: ["prat"] },
+    { p: "ANG", name: "Anglais", cats: ["en"] },
+    { p: "ESP", name: "Espagnol", cats: ["es"] },
+    { p: "ALE", name: "Tout mélangé (culture + langues)", cats: E.KNOW.concat(["en", "es"]) }
+  ];
+  const DOM = Object.fromEntries(DOMAINS.map(d => [d.p, d]));
+  const LEVELS = [[0, "Mélangée"], [1, "1. Débutant"], [2, "2. Intermédiaire"], [3, "3. Avancé"], [4, "4. Expert"], [5, "5. Expert international"]];
+  const COUNTS = [5, 10, 15, 20];
+  const TIMERS = [0, 15, 30, 60];
+
+  const chk3 = (x) => { const h = U.hash("wka-partie|" + x); return parseInt(h, 36) & 7; };
+
+  // ---- Code de partie ----
+  function encode(o) {
+    const dom = DOM[o.dom] ? o.dom : "MIX";
+    const lv = U.clamp(o.level | 0, 0, 5), ci = Math.max(0, COUNTS.indexOf(o.count)), ti = Math.max(0, TIMERS.indexOf(o.timer));
+    const seed = (o.seed >>> 0) & 0xFFFFF;
+    const payload = ((lv * 4 + ci) * 4 + ti) * 0x100000 + seed;          // 27 bits
+    const full = payload * 8 + chk3(dom + payload);                      // 30 bits
+    let s = "";
+    for (let i = 5; i >= 0; i--) s += ALPHA[Math.floor(full / Math.pow(32, i)) % 32];
+    return dom + "-" + s;
+  }
+  function normalize(txt) {
+    const t = String(txt || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const m = t.match(/([A-Z]{3})([2-9A-HJ-NP-Z]{6})/);
+    return m ? m[1] + "-" + m[2] : null;
+  }
+  function decode(txt) {
+    const code = normalize(txt); if (!code) return null;
+    const dom = code.slice(0, 3), body = code.slice(4);
+    if (!DOM[dom]) return null;
+    let full = 0;
+    for (const c of body) { const v = ALPHA.indexOf(c); if (v < 0) return null; full = full * 32 + v; }
+    const check = full % 8, payload = Math.floor(full / 8);
+    if (chk3(dom + payload) !== check) return null;
+    const seed = payload % 0x100000, rest = Math.floor(payload / 0x100000);
+    const ti = rest % 4, ci = Math.floor(rest / 4) % 4, lv = Math.floor(rest / 16);
+    if (lv > 5) return null;
+    return { code, dom, domain: DOM[dom], level: lv, count: COUNTS[ci], timer: TIMERS[ti], seed };
+  }
+  function newCode(o) {
+    const seed = (Date.now() ^ Math.floor(Math.random() * 0x100000)) & 0xFFFFF;
+    return encode(Object.assign({}, o, { seed }));
+  }
+  function describe(g) {
+    const lv = LEVELS.find(l => l[0] === g.level)[1].replace(/^\d\. /, "");
+    return `${g.domain.name} · difficulté ${lv.toLowerCase()} · ${g.count} questions · ${g.timer ? g.timer + " s par question" : "sans chronomètre"}`;
+  }
+
+  // ---- Tirage reproductible des questions ----
+  const NullAdapter = { load() { return null; }, save() { return true; }, remove() { } };
+  const cache = {};
+  function questions(txt) {
+    const g = decode(txt); if (!g) return null;
+    if (cache[g.code]) return cache[g.code];
+    const blank = new Store(NullAdapter, "partie");
+    const sess = new E.Session(blank, { mode: "multi", cats: g.domain.cats.slice(), level: g.level || 3, count: g.count, mcqOnly: true, noAudio: true, seed: g.seed ^ 0x5EED });
+    const qs = [], perGen = {}, cap = Math.max(2, Math.ceil(g.count / 4));
+    // Variété : un même type de question ne revient pas plus d'un quart du temps (sauf si le stock manque).
+    const tryOne = sess._try;
+    sess._try = function (cat, level, stage) { const q = tryOne.call(this, cat, level, stage); if (q && q.gen !== "bank" && stage < 3 && (perGen[q.gen] || 0) >= cap) return null; return q; };
+    // Si le stock manque au niveau demandé (petits domaines), on élargit progressivement aux niveaux voisins.
+    for (const widen of [0, 1, 2, 4]) {
+      sess.levelFor = function (cat) {
+        const top = E.CAT[cat].lang ? 6 : 5;
+        if (!g.level) return 1 + this.r.int(top);
+        return U.clamp(g.level + (widen ? this.r.int(2 * widen + 1) - widen : 0), 1, top);
+      };
+      sess.exhausted = false;
+      while (qs.length < g.count) { const q = sess.next(); if (!q) break; const c = Object.assign({}, q); delete c.n; delete c.renewed; qs.push(c); perGen[q.gen] = (perGen[q.gen] || 0) + 1; }
+      if (qs.length >= g.count || (!g.level && widen)) break;
+    }
+    const qh = U.hash(qs.map(q => q.fp).join(",")).slice(0, 4);
+    return (cache[g.code] = { game: g, qs, qh });
+  }
+  function sessionConfig(txt) {
+    const x = questions(txt); if (!x) return null;
+    const g = x.game;
+    return { mode: "multi", multiCode: g.code, fixed: x.qs.map(q => Object.assign({}, q)), perQuestion: g.timer, title: "À plusieurs · " + g.code, cats: g.domain.cats.slice() };
+  }
+
+  // ---- Code de score ----
+  const cleanName = n => String(n || "").trim().replace(/[\/\s]+/g, "_").replace(/[^\p{L}\p{N}_'.-]/gu, "").slice(0, 16) || "Joueur";
+  const showName = n => String(n).replace(/_/g, " ");
+  function scoreCode(s) {
+    const name = cleanName(s.name);
+    const base = ["WKA1", s.code, name, s.correct, s.total, s.secs, (s.mask >>> 0).toString(36), s.qh].join("/");
+    return base + "/" + U.hash(base).slice(0, 4);
+  }
+  const RX = /WKA1\/([A-Z]{3}-[2-9A-HJ-NP-Z]{6})\/([^\/\s]{1,16})\/(\d{1,2})\/(\d{1,2})\/(\d{1,5})\/([0-9a-z]{1,5})\/([0-9a-z]{1,4})\/([0-9a-z]{1,4})/g;
+  function parseScores(text) {
+    const out = [], bad = [];
+    String(text || "").replace(RX, (all, code, name, c, t, secs, mask, qh, ck) => {
+      const base = all.slice(0, all.lastIndexOf("/"));
+      const s = { code, name: showName(name), correct: +c, total: +t, secs: +secs, mask: parseInt(mask, 36), qh };
+      if (U.hash(base).slice(0, 4) !== ck || s.correct > s.total || !decode(code)) bad.push(all); else out.push(s);
+      return all;
+    });
+    return { scores: out, bad };
+  }
+  function fromSummary(code, name, summary) {
+    const x = questions(code); const total = x ? x.qs.length : summary.n;
+    let mask = 0; summary.items.forEach((it, i) => { if (it.correct && i < 30) mask |= (1 << i); });
+    const secs = Math.round(summary.items.reduce((a, it) => a + (it.ms || 0), 0) / 1000);
+    return { code, name: showName(cleanName(name)), correct: summary.correct, total, secs, mask: mask >>> 0, qh: x ? x.qh : "0" };
+  }
+  const rank = list => list.slice().sort((a, b) => b.correct - a.correct || a.secs - b.secs || a.name.localeCompare(b.name, "fr"));
+
+  // ---- Mémoire locale des parties (dans le profil) ----
+  function games(st) { st.multi = st.multi || { games: {} }; st.multi.games = st.multi.games || {}; return st.multi.games; }
+  function game(st, code) { const G = games(st); return G[code] || (G[code] = { code, created: Date.now(), scores: {} }); }
+  function addScore(st, s, own) {
+    const g = game(st, s.code), key = s.name.toLowerCase(), prev = g.scores[key];
+    if (prev && prev.own) return { kept: true, s: prev };   // ma première partie compte, et mon propre code recollé ne la remplace pas
+    g.scores[key] = Object.assign({}, s, { own: !!own, at: Date.now() });
+    g.last = Date.now();
+    return { added: !prev, updated: !!prev, s: g.scores[key] };
+  }
+
+  W.WKA.multi = { ALPHA, DOMAINS, DOM, LEVELS, COUNTS, TIMERS, encode, decode, normalize, newCode, describe, questions, sessionConfig, scoreCode, parseScores, fromSummary, rank, games, game, addScore, cleanName, showName };
+})(typeof window !== "undefined" ? window : globalThis);
 </script>
 <!-- Couche PRÉSENTATION -->
 <script>/* World Knowledge Academy — Interface, socle commun (couche PRÉSENTATION)
@@ -4240,6 +4384,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
     search: '<circle cx="11" cy="11" r="6"/>' + P("m20 20-4-4"), more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
     target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/>', bulb: P("M9 18h6M10 21h4|M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.5 1 2.5h6c0-1 .2-1.7 1-2.5A6 6 0 0 0 12 3z"),
     cal: '<rect x="4" y="5" width="16" height="15" rx="2"/>' + P("M4 10h16M9 3v4M15 3v4"), note: P("M6 3h12v18H6z|M9 8h6M9 12h6M9 16h4"), check: P("m5 12 5 5 9-10"),
+    users: '<circle cx="9" cy="8" r="3.5"/><circle cx="17" cy="9" r="2.6"/>' + P("M2.5 20a6.5 6.5 0 0 1 13 0|M15 14.5a5 5 0 0 1 6.5 4.8"),
     lang: P("M4 5h9M8.5 3v2|M6 5c0 4 3 7 6 8|M11 5c0 4-3 7-6 8|M13 21l4-10 4 10M14.5 17h5")
   };
   const icon = (n, cls) => `<svg class="ico ${cls || ""}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ""}</svg>`;
@@ -4256,7 +4401,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
 
   // ---------- Navigation (groupée) ----------
   const NAV = [
-    { g: "Apprendre", items: [["accueil", "Accueil", "home"], ["entrainer", "S'entraîner", "play"], ["categories", "Catégories", "grid"], ["situations", "Situations réelles", "compass"], ["documents", "Apprendre avec des documents", "doc"]] },
+    { g: "Apprendre", items: [["accueil", "Accueil", "home"], ["entrainer", "S'entraîner", "play"], ["categories", "Catégories", "grid"], ["multijoueur", "Jouer à plusieurs", "users"], ["situations", "Situations réelles", "compass"], ["documents", "Apprendre avec des documents", "doc"]] },
     { g: "Langues", items: [["langue-en", "Anglais", "lang", "🇬🇧"], ["langue-es", "Espagnol", "lang", "🇪🇸"]] },
     { g: "Explorer le monde", items: [["monde", "Carte du monde", "map"], ["comparer", "Comparateur de pays", "scale"], ["fiches", "Fiches thématiques", "book"]] },
     { g: "Mon carnet", items: [["dictionnaire", "Dictionnaire", "note"], ["glossaire", "Glossaire", "bulb"], ["revisions", "Révisions", "redo"]] },
@@ -4266,6 +4411,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
   const TABS = [["accueil", "Accueil", "home"], ["entrainer", "Jouer", "play"], ["langues", "Langues", "lang"], ["monde", "Monde", "globe"], ["plus", "Plus", "more"]];
   const SECTION = r => {
     if (r.startsWith("pays-") || r === "comparer" || r === "fiches") return "monde";
+    if (r.startsWith("partie-")) return "multijoueur";
     if (r.startsWith("situation")) return "situations";
     if (r.startsWith("langue")) return r;
     return r;
@@ -4276,7 +4422,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
     const cnt = { revisions: due, dictionnaire: dictDue };
     document.getElementById("sidenav").innerHTML = NAV.map(gr => `<div class="grp"><span>${gr.g}</span>${gr.items.map(([id, l, ic, em]) =>
       `<a href="#${id}" ${r === id ? 'aria-current="page"' : ""}>${em ? `<span class="emo" style="font-size:1.05rem;width:20px;text-align:center">${em}</span>` : icon(ic)}<span>${l}</span>${cnt[id] ? `<span class="cnt">${cnt[id]}</span>` : ""}</a>`).join("")}</div>`).join("");
-    const tabOf = r.startsWith("langue") ? "langues" : ["accueil", "entrainer", "monde"].includes(r) ? r : "plus";
+    const tabOf = r.startsWith("langue") ? "langues" : ["accueil", "entrainer", "monde"].includes(r) ? r : r === "multijoueur" ? "entrainer" : "plus";
     document.getElementById("tabbar").innerHTML = TABS.map(([id, l, ic]) => id === "plus"
       ? `<button data-act="sheet" ${tabOf === "plus" ? 'aria-current="page"' : ""} aria-label="Plus de rubriques">${icon(ic)}<span>${l}</span></button>`
       : `<a href="#${id}" ${tabOf === id ? 'aria-current="page"' : ""}>${icon(ic)}<span>${l}</span></a>`).join("");
@@ -4855,6 +5001,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
     ["expert", "Expert", "star", "Uniquement les niveaux les plus difficiles."],
     ["revision", "Révision", "redo", "Vos erreurs passées, en répétition espacée."],
     ["examen", "Examen", "exam", "Temps limité, aucune correction avant la fin, note sur 20."],
+    ["multijoueur", "À plusieurs", "users", "Un code à partager : tout le monde a les mêmes questions, puis on compare les scores."],
     ["situations", "Situations réelles", "compass", "Fiche de paie, bail, crédit, hôtel à Londres…"],
     ["documents", "Documents", "doc", "Graphiques, tableaux, cartes, extraits de textes à analyser."],
     ["langues", "Langues", "lang", "Anglais et espagnol, du niveau A1 au C2."]
@@ -4887,7 +5034,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
   const rerenderTrain = () => { UI.views.entrainer(); };
   UI.onData("mode", id => {
     if (id === "libre" || id === "examen") { app.ui.cfgMode = id; rerenderTrain(); document.getElementById("cfgpanel").scrollIntoView({ behavior: "smooth", block: "start" }); return; }
-    if (["monde", "situations", "documents", "langues"].includes(id)) return go(id);
+    if (["monde", "situations", "documents", "langues", "multijoueur"].includes(id)) return go(id);
     if (id === "defi") return UI.startQuiz(F.dailyConfig());
     if (id === "dix") return UI.startQuiz({ mode: "dix", cats: E.KNOW, level: "adaptive", count: 10 });
     if (id === "aleatoire") return UI.startQuiz({ mode: "aleatoire", cats: E.KNOW.concat(["en", "es"]), level: "adaptive", count: 15, mcqOnly: true });
@@ -5176,6 +5323,161 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
       <div class="stack"><div class="card stack"><h2>Évolution</h2>${UI.lineChart(sess.map(s => ({ v: Math.round(s.score20 * 5), c: s.correct, n: s.n, label: new Date(s.start).toLocaleDateString("fr-FR", { day: "numeric", month: "short" }) })))}</div>
         <div class="card stack"><h2>Examens blancs</h2>${L.exams.length ? `<div class="list">${L.exams.slice().reverse().map(x => `<div class="row between"><span>${esc((D.LANG[k].exams.find(e => e.id === x.id) || {}).name || x.id)}<br><span class="xs muted">${new Date(x.date).toLocaleDateString("fr-FR")}</span></span><span class="chip ${x.pass ? "pill-good" : "pill-warn"}">${x.score20}/20</span></div>`).join("")}</div>` : `<div class="empty">Aucun examen blanc pour l'instant.</div>`}</div></div></div>`;
   }
+})();
+
+/* World Knowledge Academy — Page « Jouer à plusieurs » (couche PRÉSENTATION)
+ * Créer une partie (code à partager), rejoindre avec un code, partager son code de score, coller ceux des autres, comparer.
+ * Toute la logique (codes, tirage, scores) est dans WKA.multi.
+ */
+(function () {
+  "use strict";
+  const UI = window.WKA.ui, M = window.WKA.multi, { store, app, root, esc, icon, toast, save, go } = UI;
+  const S = () => store.s;
+  UI.MODE_NAMES.multi = "À plusieurs";
+  const draft = { dom: "MIX", level: 0, count: 10, timer: 0 };
+  const paste = {};   // texte en cours de saisie, par partie
+
+  const fmtSecs = s => s < 60 ? s + " s" : Math.floor(s / 60) + " min " + String(s % 60).padStart(2, "0");
+  const baseUrl = () => location.href.split("#")[0];
+  const inviteText = g => `Viens jouer avec moi sur World Knowledge Academy ! Partie ${g.code} (${M.describe(g)}).\nOuvre ce lien : ${baseUrl()}#partie-${g.code}\nou tape le code ${g.code} dans « Jouer à plusieurs ».`;
+  const scoreText = s => `J'ai eu ${s.correct}/${s.total} en ${fmtSecs(s.secs)} à la partie ${s.code} sur World Knowledge Academy !\nColle ce message dans l'app (page de la partie) pour comparer :\n${M.scoreCode(s)}\nPour jouer aussi : ${baseUrl()}#partie-${s.code}`;
+
+  function share(text, title) {
+    if (navigator.share) { navigator.share({ title: title || "World Knowledge Academy", text }).catch(() => { }); return; }
+    copy(text);
+  }
+  function copy(text) {
+    const done = () => toast("Copié ! Tu peux le coller dans un message (WhatsApp, SMS…).");
+    if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done)); return; }
+    fallbackCopy(text, done);
+  }
+  function fallbackCopy(text, done) {
+    const t = document.createElement("textarea"); t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0"; document.body.appendChild(t); t.select();
+    let ok = false; try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    t.remove(); if (ok) done(); else toast("Copie impossible ici : sélectionne le texte et copie-le à la main.");
+  }
+
+  // ---------- Accueil du mode : rejoindre, créer, mes parties ----------
+  UI.views.multijoueur = function () {
+    const games = Object.values(M.games(S())).filter(g => M.decode(g.code)).sort((a, b) => (b.last || b.created) - (a.last || a.created)).slice(0, 12);
+    root.innerHTML = `<div class="wrap narrow"><div class="pagehead"><span class="eyebrow">Jouer à plusieurs</span><h1>Les mêmes questions pour tout le monde</h1>
+      <p>1. Une personne crée une partie et partage le code. 2. Chacun joue sur son téléphone, quand il veut : tout le monde a exactement les mêmes questions, dans le même ordre. 3. À la fin, chacun partage son code de score, et l'app affiche le classement.</p></div>
+      <div class="card stack" style="gap:12px"><h2>Rejoindre une partie</h2>
+        <div class="row" style="align-items:flex-end"><label class="field" for="mjoin" style="flex:1 1 200px">Code reçu<input id="mjoin" class="mono" placeholder="Ex. : GEO-7K2M9Q" autocomplete="off" autocapitalize="characters" spellcheck="false" style="text-transform:uppercase;letter-spacing:.08em"></label>
+        <button class="btn primary" data-act="mjoin">Rejoindre</button></div>
+        <span class="xs muted">Tu peux aussi coller tout le message reçu : l'app y trouve le code toute seule.</span></div>
+      <div class="card stack" style="gap:16px" id="mcreate"><h2>Créer une partie</h2>
+        <div class="stack"><span class="eyebrow">Thème</span><div class="row" style="gap:6px">${M.DOMAINS.map(d => `<button class="chip ${draft.dom === d.p ? "sel" : ""}" data-mdom="${d.p}">${esc(d.name)}</button>`).join("")}</div></div>
+        <div class="stack"><span class="eyebrow">Difficulté</span><div class="seg">${M.LEVELS.map(([v, l]) => `<button data-mlevel="${v}" class="${draft.level === v ? "sel" : ""}">${esc(l)}</button>`).join("")}</div></div>
+        <div class="row" style="gap:24px;align-items:flex-start">
+          <div class="stack"><span class="eyebrow">Nombre de questions</span><div class="seg">${M.COUNTS.map(n => `<button data-mcount="${n}" class="${draft.count === n ? "sel" : ""}">${n}</button>`).join("")}</div></div>
+          <div class="stack"><span class="eyebrow">Chronomètre par question</span><div class="seg">${M.TIMERS.map(n => `<button data-mtimer="${n}" class="${draft.timer === n ? "sel" : ""}">${n ? n + " s" : "Sans"}</button>`).join("")}</div></div></div>
+        <div><button class="btn primary lg" data-act="mcreate">${icon("users")} Créer la partie et obtenir le code</button></div></div>
+      ${games.length ? `<div class="stack"><h2>Mes parties</h2>${games.map(g => { const d = M.decode(g.code), sc = Object.values(g.scores), me = sc.find(x => x.own);
+        return `<a class="card link" href="#partie-${g.code}"><div class="row between"><b class="mono" style="font-size:1.1rem;letter-spacing:.06em">${g.code}</b><span class="chip">${sc.length} joueur${sc.length > 1 ? "s" : ""}</span></div>
+          <span class="small muted">${esc(M.describe(d))}</span><span class="small">${me ? `Ton score : <b>${me.correct}/${me.total}</b> en ${fmtSecs(me.secs)}` : "Pas encore jouée"}</span></a>`; }).join("")}</div>` : ""}
+    </div>`;
+    const inp = document.getElementById("mjoin");
+    if (inp) inp.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); UI.acts.mjoin(); } });
+  };
+  const rerender = () => UI.views.multijoueur();
+  UI.onData("mdom", v => { draft.dom = v; rerender(); });
+  UI.onData("mlevel", v => { draft.level = +v; rerender(); });
+  UI.onData("mcount", v => { draft.count = +v; rerender(); });
+  UI.onData("mtimer", v => { draft.timer = +v; rerender(); });
+  UI.on("mcreate", () => { const code = M.newCode(draft); M.game(S(), code); save(); go("partie-" + code); });
+  UI.on("mjoin", () => {
+    const el = document.getElementById("mjoin"), raw = el ? el.value : "";
+    const code = M.normalize(raw);
+    if (!code) { toast("Je ne trouve pas de code. Il ressemble à GEO-7K2M9Q : 3 lettres, un tiret, puis 6 caractères."); return; }
+    if (!M.decode(code)) { toast(`Le code ${esc(code)} contient une faute de frappe. Vérifie-le avec la personne qui l'a envoyé.`); return; }
+    go("partie-" + code);
+  });
+
+  // ---------- Page d'une partie ----------
+  function board(code, x) {
+    const g = M.games(S())[code], list = M.rank(Object.values((g || {}).scores || {}));
+    if (!list.length) return `<p class="muted small">Personne n'a encore de score. Joue la partie, puis colle ici les codes de score de tes amis.</p>`;
+    const me = list.find(s => s.own), medals = ["🥇", "🥈", "🥉"];
+    const n = x.qs.length, cols = Array.from({ length: n }, (_, i) => i);
+    const okCount = cols.map(i => list.filter(s => (s.mask >>> i) & 1).length);
+    return `<div style="overflow-x:auto"><table class="data"><thead><tr><th>#</th><th>Joueur</th><th class="n">Score</th><th class="n">Temps</th><th></th></tr></thead><tbody>
+      ${list.map((s, i) => `<tr><td>${medals[i] || i + 1}</td><td><b>${esc(s.name)}</b>${s.own ? ` <span class="chip pill-good">toi</span>` : ""}${s.qh !== x.qh ? ` <span class="chip pill-warn" title="Ce joueur n'avait pas exactement les mêmes questions : l'un de vous deux n'a pas la dernière version de l'app.">questions différentes</span>` : ""}</td>
+        <td class="n"><b>${s.correct}/${s.total}</b></td><td class="n">${fmtSecs(s.secs)}</td><td>${s.own ? "" : `<button class="btn sm ghost icon" data-mdel="${esc(s.name.toLowerCase())}" aria-label="Retirer ${esc(s.name)} du classement">${icon("trash")}</button>`}</td></tr>`).join("")}</tbody></table></div>
+      ${list.length > 1 || me ? `<h3 style="margin-top:8px">Question par question</h3><div style="overflow-x:auto"><table class="data"><thead><tr><th>Joueur</th>${cols.map(i => `<th class="n">${i + 1}</th>`).join("")}</tr></thead><tbody>
+        ${list.map(s => `<tr><td class="nowrap">${esc(s.name)}</td>${cols.map(i => `<td class="n" style="color:var(--${(s.mask >>> i) & 1 ? "good" : "bad"})">${(s.mask >>> i) & 1 ? "✓" : "✗"}</td>`).join("")}</tr>`).join("")}
+        <tr><td class="muted">Réussite</td>${okCount.map(c => `<td class="n muted" style="white-space:nowrap">${Math.round(c / list.length * 100)}%</td>`).join("")}</tr></tbody></table></div>
+        ${me ? `<details class="corr"><summary><span style="flex:1">Voir les ${n} questions de la partie</span></summary><ol class="small" style="padding-left:20px;display:grid;gap:6px">${x.qs.map((q, i) => `<li>${esc(q.q)}${q.flagPrompt ? " " + UI.U.flag(q.flagPrompt) : ""} — <b>${esc(q.optFlags ? (UI.BY[q.opts[q.ans]] || {}).name : q.opts[q.ans])}</b> <span class="muted">(${okCount[i]}/${list.length} bonne${okCount[i] > 1 ? "s" : ""} réponse${okCount[i] > 1 ? "s" : ""})</span></li>`).join("")}</ol></details>`
+        : `<p class="xs muted">Les questions et réponses s'afficheront ici une fois que tu auras joué.</p>`}` : ""}`;
+  }
+  UI.views["partie-*"] = function (r) {
+    const code = M.normalize(r.slice(7)), g = code && M.decode(code);
+    if (!g) { root.innerHTML = `<div class="wrap narrow"><div class="card stack"><h1>Code introuvable</h1><p class="notice">Ce code de partie n'est pas valide (faute de frappe ?).</p><a class="btn" href="#multijoueur">Retour à « Jouer à plusieurs »</a></div></div>`; return; }
+    const x = M.questions(code), gm = M.game(S(), code), me = Object.values(gm.scores).find(s => s.own);
+    save();
+    const name = S().profile.name || "";
+    root.innerHTML = `<div class="wrap narrow">
+      <div class="card hero stack" style="gap:12px"><span class="eyebrow">Partie à plusieurs</span>
+        <div class="mono" style="font-size:clamp(2rem,9vw,3.2rem);font-weight:600;letter-spacing:.1em;line-height:1.1">${g.code}</div>
+        <p class="muted">${esc(M.describe(g))}</p>
+        <div class="row"><button class="btn sun" data-act="minvite">${icon("users")} Inviter des amis</button><button class="btn" data-act="mcopycode">Copier le code</button></div>
+        <span class="xs muted">Chacun joue quand il veut, sur son propre téléphone, avec ce même code.</span></div>
+      <div class="card stack" style="gap:12px"><h2>${me ? "Tu as déjà joué" : "À toi de jouer"}</h2>
+        ${me ? `<p>Ton score : <b>${me.correct}/${me.total}</b> en ${fmtSecs(me.secs)}. Seule ta première partie compte au classement, mais tu peux rejouer pour t'entraîner.</p>
+          <div class="row"><button class="btn primary" data-act="mshareme">Partager mon score</button><button class="btn" data-act="mplay">Rejouer (hors classement)</button></div>`
+        : `<div class="row" style="align-items:flex-end"><label class="field" for="mname" style="flex:1 1 200px">Ton prénom (il apparaît dans le classement)<input id="mname" value="${esc(name)}" maxlength="16" placeholder="Ex. : Adri" autocomplete="given-name"></label>
+          <button class="btn primary lg" data-act="mplay">Commencer la partie</button></div>
+          <span class="xs muted">${x.qs.length} questions${g.timer ? `, ${g.timer} secondes pour chacune` : ""}. Les questions non répondues comptent comme fausses.</span>`}</div>
+      <div class="card stack" style="gap:12px"><h2>Classement</h2>
+        ${board(code, x)}
+        <label class="field" for="mpaste">Colle ici les messages de score de tes amis (un ou plusieurs à la fois)<textarea id="mpaste" rows="3" placeholder="WKA1/${g.code}/…">${esc(paste[code] || "")}</textarea></label>
+        <div><button class="btn primary" data-act="mpaste">Ajouter au classement</button></div></div>
+      <a class="btn ghost" href="#multijoueur">${icon("back")} Toutes mes parties</a></div>`;
+    const ta = document.getElementById("mpaste"); if (ta) ta.addEventListener("input", () => { paste[code] = ta.value; });
+  };
+  const curCode = () => M.normalize(UI.route().slice(7));
+  UI.on("minvite", () => { const g = M.decode(curCode()); if (g) share(inviteText(g), "Partie " + g.code); });
+  UI.on("mcopycode", () => { const c = curCode(); if (c) copy(c); });
+  UI.on("mshareme", () => { const c = curCode(), me = Object.values(M.game(S(), c).scores).find(s => s.own); if (me) share(scoreText(me), "Mon score"); });
+  UI.on("mplay", () => {
+    const code = curCode(); const cfg = M.sessionConfig(code); if (!cfg) return;
+    const el = document.getElementById("mname");
+    if (el) { const n = el.value.trim(); if (!n) { toast("Écris ton prénom pour apparaître dans le classement."); el.focus(); return; } S().profile.name = n; save(); }
+    cfg.multiName = S().profile.name || "Joueur";
+    UI.startQuiz(cfg);
+  });
+  UI.on("mpaste", () => {
+    const code = curCode(), ta = document.getElementById("mpaste"), txt = ta ? ta.value : "";
+    const { scores, bad } = M.parseScores(txt);
+    const mine = scores.filter(s => s.code === code), other = scores.filter(s => s.code !== code);
+    let added = 0; mine.forEach(s => { const r = M.addScore(S(), s, false); if (!r.kept) added++; });
+    other.forEach(s => M.addScore(S(), s, false));
+    save();
+    const msgs = [];
+    if (added) msgs.push(`${added} score${added > 1 ? "s" : ""} ajouté${added > 1 ? "s" : ""} au classement.`);
+    if (other.length) msgs.push(`${other.length} score${other.length > 1 ? "s" : ""} d'une autre partie, rangé${other.length > 1 ? "s" : ""} dans « Mes parties ».`);
+    if (bad.length) msgs.push(`${bad.length} code${bad.length > 1 ? "s" : ""} abîmé${bad.length > 1 ? "s" : ""} ou modifié${bad.length > 1 ? "s" : ""}, ignoré${bad.length > 1 ? "s" : ""}.`);
+    if (!scores.length && !bad.length) msgs.push("Aucun code de score trouvé. Il commence par WKA1/ : copie tout le message reçu.");
+    toast(msgs.join(" "), 5000);
+    if (added || other.length) paste[code] = "";
+    UI.render();
+  });
+  UI.onData("mdel", key => { const g = M.game(S(), curCode()); if (g.scores[key] && !g.scores[key].own) { delete g.scores[key]; save(); UI.render(); } });
+
+  // ---------- Fin de partie : enregistrer et partager son score ----------
+  const prevExtra = UI.resultExtra;
+  UI.resultExtra = r => {
+    const before = prevExtra ? prevExtra(r) : "";
+    const cfg = r.cfg || {}; if (!cfg.multiCode) return before;
+    if (!r.multi) { const s = M.fromSummary(cfg.multiCode, cfg.multiName, r.summary); const res = M.addScore(S(), s, true); save(); r.multi = { s: res.s, replay: !!res.kept, now: s }; }
+    const m = r.multi, s = m.s;
+    return before + `<div class="card hero stack" style="gap:12px"><span class="eyebrow">Partie ${esc(cfg.multiCode)}</span>
+      <h2>${m.replay ? `Cette fois : ${m.now.correct}/${m.now.total}` : `Ton score : ${s.correct}/${s.total} en ${fmtSecs(s.secs)}`}</h2>
+      <p class="muted">${m.replay ? `C'était une revanche : ton score officiel reste ${s.correct}/${s.total}.` : "Envoie ton score aux autres joueurs, et colle le leur dans la page de la partie pour voir le classement."}</p>
+      <div class="mono small" style="background:rgba(255,255,255,.14);padding:8px 10px;border-radius:10px;word-break:break-all">${esc(M.scoreCode(s))}</div>
+      <div class="row"><button class="btn sun" data-act="mshareres">Partager mon score</button><a class="btn" href="#partie-${esc(cfg.multiCode)}">Voir le classement</a></div></div>`;
+  };
+  UI.on("mshareres", () => { const r = app.result; if (r && r.multi) share(scoreText(r.multi.s), "Mon score"); });
 })();
 
 /* World Knowledge Academy — Explorer le monde : carte interactive, fiches pays, parcours par continent, comparateur, fiches thématiques */
