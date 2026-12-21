@@ -310,6 +310,25 @@ table.data td.hl { background: var(--sage-soft); font-weight: 700; }
 @media (max-width: 560px) { .dline { grid-template-columns: minmax(0, 1fr) auto; } .dline > div:nth-child(2) { grid-column: 1; } .dline > div:nth-child(3) { grid-row: 1 / span 2; grid-column: 2; flex-direction: column; align-items: flex-end; } }
 .seg { display: inline-flex; gap: 4px; }
 
+/* ---------- Jeu à plusieurs en direct ---------- */
+.lv-code { font-size: clamp(2rem, 9vw, 3.2rem); font-weight: 600; letter-spacing: .1em; line-height: 1.1; }
+.lv-timer { height: 10px; border-radius: 99px; background: var(--surface-2); border: 1px solid var(--line); overflow: hidden; }
+.lv-timer i { display: block; height: 100%; background: var(--sage-deep, var(--accent)); border-radius: 99px; transition: width .2s linear; }
+.lv-timer i.low { background: var(--terra); }
+.live .opt .lv-who { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 4px; padding-left: 40px; }
+.live .opt .lv-who .chip { font-size: .74rem; padding: 2px 8px; }
+.lv-rank { display: grid; gap: 6px; }
+.lv-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 12px; background: var(--surface-2); }
+.lv-row.me { outline: 2px solid var(--accent); }
+.lv-pos { width: 28px; text-align: center; font-weight: 700; } .lv-nm { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.lv-gain { font-size: .8rem; font-weight: 700; } .lv-gain.ok { color: var(--good); } .lv-gain.ko { color: var(--muted); }
+.lv-sc { font-weight: 600; }
+.lv-podium { display: flex; justify-content: center; align-items: flex-end; gap: 10px; }
+.lv-podium > div { display: grid; gap: 4px; justify-items: center; width: 30%; max-width: 130px; }
+.lv-podium b { overflow-wrap: anywhere; }
+.lv-step { width: 100%; border-radius: 12px 12px 0 0; background: rgba(255, 255, 255, .18); display: grid; place-items: center; font-size: 1.6rem; }
+.live .verdict { font-weight: 700; } .live .verdict.ok { color: var(--good); } .live .verdict.ko { color: var(--bad); }
+
 </style>
 </head>
 <body>
@@ -4374,6 +4393,271 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
 
   W.WKA.multi = { ALPHA, DOMAINS, DOM, LEVELS, COUNTS, TIMERS, encode, decode, normalize, newCode, describe, questions, sessionConfig, scoreCode, parseScores, fromSummary, rank, games, game, addScore, cleanName, showName };
 })(typeof window !== "undefined" ? window : globalThis);
+
+/* World Knowledge Academy — Jeu à plusieurs EN DIRECT (couche LOGIQUE)
+ * Tout le monde dans la même « salle » au même moment : chrono par question, on passe dès que tout le monde a répondu,
+ * puis chacun voit la bonne réponse, ce qu'ont choisi les autres et le classement.
+ *
+ * Pas de serveur à nous : les téléphones se parlent par un relais public gratuit (protocole MQTT sur WebSocket,
+ * comme une messagerie de groupe). Le téléphone qui crée la partie est l'« hôte » : il tient le chrono, compte les points
+ * et diffuse l'état de la partie. Les questions ne passent pas par le relais : chaque téléphone les tire lui-même
+ * à partir du code de partie (même tirage que le mode « chacun à son rythme »).
+ * Les messages du relais sont publics (comme une salle ouverte) : on n'y envoie que des prénoms et des numéros de réponse.
+ */
+(function (W) {
+  const M = W.WKA.multi;
+  const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
+  const brokers = () => (W.WKA_LIVE_BROKERS && W.WKA_LIVE_BROKERS.length ? W.WKA_LIVE_BROKERS : BROKERS);
+  const PREFIX = "wka-live/v1/";
+  const REVEAL_MS = 8000, MAX_PLAYERS = 30;
+  const rid = () => Math.random().toString(36).slice(2, 10);
+  const now = () => Date.now();
+
+  // ---------- Client MQTT 3.1.1 minimal (WebSocket, QoS 0) ----------
+  const te = typeof TextEncoder !== "undefined" ? new TextEncoder() : null, td = typeof TextDecoder !== "undefined" ? new TextDecoder() : null;
+  function str(s) { const b = te.encode(s); return [b.length >> 8, b.length & 255, ...b]; }
+  function packet(type, flags, body) {
+    const len = []; let x = body.length;
+    do { let d = x % 128; x = Math.floor(x / 128); if (x > 0) d |= 128; len.push(d); } while (x > 0);
+    return new Uint8Array([(type << 4) | flags, ...len, ...body]);
+  }
+  function Mqtt(url, o) {
+    this.url = url; this.o = o; this.onmessage = null; this.onclose = null; this.ws = null; this.pid = 1; this.ping = null; this.alive = false;
+  }
+  Mqtt.prototype.connect = function (timeoutMs) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const fail = e => { if (!done) { done = true; try { this.ws.close(); } catch (x) { } reject(e); } };
+      const t = setTimeout(() => fail(new Error("délai dépassé")), timeoutMs || 6000);
+      let ws; try { ws = this.ws = new WebSocket(this.url, ["mqtt"]); } catch (e) { clearTimeout(t); return fail(e); }
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        const o = this.o, will = o.will;
+        const flags = 0x02 | (will ? 0x04 | (will.retain ? 0x20 : 0) : 0);
+        const body = [...str("MQTT"), 4, flags, 0, o.keepalive || 20, ...str(o.clientId)];
+        if (will) body.push(...str(will.topic), ...str(will.payload));
+        ws.send(packet(1, 0, body));
+      };
+      let buf = new Uint8Array(0);
+      ws.onmessage = ev => {
+        const chunk = new Uint8Array(ev.data); const nb = new Uint8Array(buf.length + chunk.length); nb.set(buf); nb.set(chunk, buf.length); buf = nb;
+        for (;;) {
+          if (buf.length < 2) break;
+          let mul = 1, len = 0, i = 1, b;
+          do { if (i >= buf.length) return; b = buf[i++]; len += (b & 127) * mul; mul *= 128; } while (b & 128);
+          if (buf.length < i + len) break;
+          const type = buf[0] >> 4, body = buf.subarray(i, i + len);
+          if (type === 2) { // CONNACK
+            clearTimeout(t);
+            if (body[1] !== 0) { fail(new Error("connexion refusée")); return; }
+            if (!done) { done = true; this.alive = true; this.ping = setInterval(() => this.raw(packet(12, 0, [])), (this.o.keepalive || 20) * 1000 * 0.6); resolve(this); }
+          } else if (type === 3) { // PUBLISH
+            const tl = (body[0] << 8) | body[1], topic = td.decode(body.subarray(2, 2 + tl));
+            const qos = (buf[0] >> 1) & 3, start = 2 + tl + (qos ? 2 : 0);
+            const payload = td.decode(body.subarray(start));
+            if (this.onmessage) try { this.onmessage(topic, payload, !!(buf[0] & 1)); } catch (e) { console.error(e); }
+          }
+          buf = buf.slice(i + len);
+        }
+      };
+      ws.onclose = () => { clearTimeout(t); clearInterval(this.ping); const was = this.alive; this.alive = false; if (!done) fail(new Error("fermée")); else if (was && this.onclose) this.onclose(); };
+      ws.onerror = () => { };
+    });
+  };
+  Mqtt.prototype.raw = function (p) { try { if (this.ws && this.ws.readyState === 1) this.ws.send(p); } catch (e) { /* hors ligne */ } };
+  Mqtt.prototype.sub = function (topic) { const id = this.pid++ & 0xFFFF || 1; this.raw(packet(8, 2, [id >> 8, id & 255, ...str(topic), 0])); };
+  Mqtt.prototype.pub = function (topic, payload, retain) { this.raw(packet(3, retain ? 1 : 0, [...str(topic), ...te.encode(payload)])); };
+  Mqtt.prototype.end = function () { this.alive = false; clearInterval(this.ping); this.raw(packet(14, 0, [])); try { this.ws.close(); } catch (e) { } };
+
+  // ---------- Salle ----------
+  // role "host" : tient l'état ; role "guest" : envoie ses réponses et affiche l'état reçu.
+  function Room(code, opts) {
+    const g = M.decode(code); if (!g) throw new Error("Code de partie invalide.");
+    this.code = g.code; this.game = g; this.host = !!opts.host; this.id = opts.id || rid(); this.name = M.showName(M.cleanName(opts.name));
+    this.qs = M.questions(g.code).qs; this.timerMs = (g.timer || 30) * 1000;
+    this.T = PREFIX + g.code; this.onchange = opts.onchange || (() => { }); this.status = "off"; this.snap = null; this.mine = {}; this.recvAt = 0;
+    this.closed = false; this.timers = [];
+    if (this.host) this.S = { ph: "lobby", qi: -1, endsAt: 0, revealAt: 0, players: {}, answers: {}, seq: 0, moved: null };
+  }
+  Room.prototype._emit = function () { try { this.onchange(this); } catch (e) { console.error(e); } };
+
+  // Connexion : l'hôte prend le premier relais qui répond ; un invité cherche la salle sur chaque relais.
+  Room.prototype.open = async function () {
+    this.status = "connecting"; this._emit();
+    const list = brokers();
+    for (let i = 0; i < list.length; i++) {
+      const ok = await this._tryBroker(list[i], i);
+      if (ok) { this.brokerIndex = i; this.status = "on"; this._emit(); return true; }
+    }
+    this.status = this.host ? "nonet" : "notfound"; this._emit(); return false;
+  };
+  Room.prototype._mqtt = function (url) {
+    const will = this.host ? { topic: this.T + "/state", payload: JSON.stringify({ v: 1, ph: "closed" }), retain: true }
+      : { topic: this.T + "/p/" + this.id, payload: JSON.stringify({ t: "bye" }) };
+    return new Mqtt(url, { clientId: "wka-" + this.id + "-" + rid().slice(0, 4), keepalive: 20, will });
+  };
+  Room.prototype._tryBroker = async function (url, idx) {
+    const c = this._mqtt(url);
+    try { await c.connect(6000); } catch (e) { return false; }
+    if (this.closed) { c.end(); return false; }
+    this.c = c; this.url = url;
+    c.onmessage = (t, p, r) => this._onMessage(t, p, r);
+    c.onclose = () => this._reconnect();
+    if (this.host) { c.sub(this.T + "/p/+"); this._publish(); return true; }
+    c.sub(this.T + "/state");
+    // L'hôte laisse l'état « épinglé » sur le relais : s'il existe, on le reçoit tout de suite.
+    const found = await new Promise(res => { const t0 = now(); const iv = setInterval(() => { if (this.snap || this.closed) { clearInterval(iv); res(!!this.snap); } else if (now() - t0 > 3500) { clearInterval(iv); res(false); } }, 100); });
+    if (!found || !this.snap || this.snap.ph === "closed") { c.onclose = null; c.end(); this.c = null; this.snap = null; return false; }
+    this._join(); return true;
+  };
+  Room.prototype._reconnect = function () {
+    if (this.closed) return;
+    this.status = "reconnecting"; this._emit();
+    let delay = 1000;
+    const again = async () => {
+      if (this.closed) return;
+      const c = this._mqtt(this.url);
+      try { await c.connect(6000); } catch (e) { delay = Math.min(delay * 2, 10000); this.timers.push(setTimeout(again, delay)); return; }
+      if (this.closed) { c.end(); return; }
+      this.c = c; c.onmessage = (t, p, r) => this._onMessage(t, p, r); c.onclose = () => this._reconnect();
+      if (this.host) { c.sub(this.T + "/p/+"); this._publish(); } else { c.sub(this.T + "/state"); this._join(); }
+      this.status = "on"; this._emit();
+    };
+    this.timers.push(setTimeout(again, delay));
+  };
+  Room.prototype._join = function () {
+    const send = () => { if (this.c) this.c.pub(this.T + "/p/" + this.id, JSON.stringify({ t: "join", nm: this.name })); };
+    send();
+    // On renvoie tant que l'hôte ne nous a pas inscrit (message perdu, hôte en train de se reconnecter…).
+    clearInterval(this.joinIv);
+    this.joinIv = setInterval(() => { if (this.closed) return clearInterval(this.joinIv); if (this.snap && this.snap.pl && this.snap.pl.some(p => p.id === this.id)) return clearInterval(this.joinIv); send(); }, 2500);
+  };
+
+  Room.prototype._onMessage = function (topic, payload, retained) {
+    if (topic === this.T + "/state") {
+      if (this.host) return;
+      if (!payload) { if (this.snap && this.snap.ph !== "end") { this.snap = { v: 1, ph: "closed" }; this._emit(); } return; }
+      let s; try { s = JSON.parse(payload); } catch (e) { return; }
+      if (!s || s.v !== 1) return;
+      if (this.snap && s.seq != null && this.snap.seq != null && s.seq < this.snap.seq && s.ph !== "closed") return;
+      const newQ = !this.snap || s.qi !== this.snap.qi || s.ph !== this.snap.ph;
+      this.snap = s; this.recvAt = now();
+      if (s.ph === "question" && newQ) this.qStart = now();
+      this.deadline = s.ph === "question" ? now() + (s.left || 0) : 0;
+      this.revealDeadline = s.ph === "reveal" ? now() + (s.left || 0) : 0;
+      this._emit(); return;
+    }
+    if (!this.host) return;
+    const id = topic.slice((this.T + "/p/").length); if (!id || id.includes("/")) return;
+    let m; try { m = JSON.parse(payload); } catch (e) { return; }
+    this._hostHandle(id, m || {});
+  };
+
+  // ---------- Logique de l'hôte ----------
+  Room.prototype._player = function (id, nm) {
+    const P = this.S.players;
+    if (!P[id]) {
+      if (Object.keys(P).length >= MAX_PLAYERS) return null;
+      let name = M.showName(M.cleanName(nm)); const taken = new Set(Object.values(P).map(p => p.nm.toLowerCase()));
+      for (let k = 2; taken.has(name.toLowerCase()); k++) name = M.showName(M.cleanName(nm)).slice(0, 13) + " " + k;
+      P[id] = { id, nm: name, sc: 0, ok: 0, mask: 0, ms: 0, on: true, at: now() };
+    }
+    return P[id];
+  };
+  Room.prototype._hostHandle = function (id, m) {
+    const S = this.S;
+    if (m.t === "join") { const p = this._player(id, m.nm); if (p) p.on = true; this._publish(); return; }
+    if (m.t === "bye") { if (S.players[id]) { S.players[id].on = false; this._checkAll(); this._publish(); } return; }
+    if (m.t === "ans") this._record(id, m.qi, m.c, m.ms);
+  };
+  Room.prototype._record = function (id, qi, c, ms) {
+    const S = this.S, p = S.players[id];
+    if (!p || S.ph !== "question" || qi !== S.qi) return;
+    const A = S.answers[qi] = S.answers[qi] || {};
+    if (A[id]) return;
+    const q = this.qs[qi]; const choice = Number.isInteger(c) && c >= 0 && c < q.opts.length ? c : -1;
+    const t = Math.max(0, Math.min(this.timerMs, Number(ms) || this.timerMs));
+    const ok = choice === q.ans;
+    const gain = ok ? 100 + Math.round(100 * (1 - t / this.timerMs)) : 0;
+    A[id] = { c: choice, ms: t, g: gain };
+    p.sc += gain; if (ok) { p.ok++; p.mask |= (1 << qi); } p.ms += t;
+    if (!this._checkAll()) this._publish();
+  };
+  Room.prototype._checkAll = function () {
+    const S = this.S; if (S.ph !== "question") return false;
+    const A = S.answers[S.qi] || {};
+    const active = Object.values(S.players).filter(p => p.on);
+    if (active.length && active.every(p => A[p.id])) { this._reveal(); return true; }
+    return false;
+  };
+  Room.prototype._clearT = function () { this.timers.forEach(clearTimeout); this.timers = []; };
+  Room.prototype.start = function () { if (!this.host || this.S.ph !== "lobby") return; this._question(0); };
+  Room.prototype._question = function (qi) {
+    const S = this.S; this._clearT();
+    if (qi >= this.qs.length) { S.ph = "end"; S.qi = this.qs.length - 1; this._publish(); return; }
+    S.ph = "question"; S.qi = qi; S.endsAt = now() + this.timerMs; S.answers[qi] = S.answers[qi] || {};
+    this.timers.push(setTimeout(() => { if (S.ph === "question" && S.qi === qi) this._reveal(); }, this.timerMs + 600));
+    this._publish();
+  };
+  Room.prototype._reveal = function () {
+    const S = this.S; this._clearT();
+    // Les joueurs connectés qui n'ont pas répondu : temps écoulé.
+    const A = S.answers[S.qi] = S.answers[S.qi] || {};
+    Object.values(S.players).forEach(p => { if (!A[p.id]) A[p.id] = { c: -1, ms: this.timerMs, g: 0, none: true }; });
+    Object.values(S.players).forEach(p => { if (A[p.id].none && !A[p.id].counted) { p.ms += this.timerMs; A[p.id].counted = true; } });
+    S.ph = "reveal"; S.revealAt = now() + REVEAL_MS;
+    const qi = S.qi;
+    this.timers.push(setTimeout(() => { if (S.ph === "reveal" && S.qi === qi) this.next(); }, REVEAL_MS));
+    this._publish();
+  };
+  Room.prototype.next = function () { if (!this.host) return; const S = this.S; if (S.ph === "reveal") this._question(S.qi + 1); };
+  Room.prototype.kick = function (id) { if (!this.host || id === this.id) return; delete this.S.players[id]; this._checkAll(); this._publish(); };
+  Room.prototype.snapshot = function () {
+    const S = this.S, A = S.answers[S.qi] || {};
+    const showAns = S.ph === "reveal" || S.ph === "end";
+    return {
+      v: 1, seq: ++S.seq, ph: S.ph, qi: S.qi, n: this.qs.length, tm: this.timerMs, host: this.id, moved: S.moved,
+      left: S.ph === "question" ? Math.max(0, S.endsAt - now()) : S.ph === "reveal" ? Math.max(0, S.revealAt - now()) : 0,
+      pl: Object.values(S.players).sort((a, b) => a.at - b.at).map(p => ({ id: p.id, nm: p.nm, sc: p.sc, ok: p.ok, mask: p.mask, s: Math.round(p.ms / 1000), on: p.on, a: !!A[p.id] && !A[p.id].none })),
+      rv: showAns && S.ph === "reveal" ? Object.fromEntries(Object.entries(A).map(([id, x]) => [id, [x.c, x.g]])) : null
+    };
+  };
+  Room.prototype._publish = function () {
+    if (!this.host) return;
+    this._player(this.id, this.name);
+    const s = this.snapshot();
+    this.snap = s; this.recvAt = now();
+    if (s.ph === "question" && (!this._lastQ || this._lastQ !== s.qi)) { this._lastQ = s.qi; this.qStart = now(); }
+    this.deadline = s.ph === "question" ? now() + s.left : 0;
+    this.revealDeadline = s.ph === "reveal" ? now() + s.left : 0;
+    if (this.c) this.c.pub(this.T + "/state", JSON.stringify(s), true);
+    this._emit();
+  };
+
+  // ---------- Actions communes ----------
+  Room.prototype.answer = function (c) {
+    const s = this.snap; if (!s || s.ph !== "question") return;
+    if (this.mine[s.qi] !== undefined) return;
+    const ms = Math.max(0, now() - (this.qStart || now()));
+    this.mine[s.qi] = c;
+    if (this.host) this._record(this.id, s.qi, c, ms);
+    else { if (this.c) this.c.pub(this.T + "/p/" + this.id, JSON.stringify({ t: "ans", qi: s.qi, c, ms })); this._emit(); }
+  };
+  // L'hôte relance une nouvelle partie : les invités sont redirigés automatiquement vers le nouveau code.
+  Room.prototype.moveTo = function (newCode) { if (!this.host) return; this.S.moved = newCode; this._publish(); };
+  Room.prototype.leave = function () {
+    if (this.closed) return; this.closed = true; this._clearT(); clearInterval(this.joinIv);
+    if (this.c) {
+      if (this.host) { if (!this.S.moved && this.S.ph !== "end") this.c.pub(this.T + "/state", JSON.stringify({ v: 1, ph: "closed" }), true); else if (!this.S.moved) this.c.pub(this.T + "/state", "", true); }
+      else this.c.pub(this.T + "/p/" + this.id, JSON.stringify({ t: "bye" }));
+      const c = this.c; c.onclose = null; setTimeout(() => c.end(), 150);
+    }
+    this.c = null;
+  };
+  Room.prototype.secondsLeft = function () { const d = this.snap && this.snap.ph === "question" ? this.deadline : this.snap && this.snap.ph === "reveal" ? this.revealDeadline : 0; return d ? Math.max(0, (d - now()) / 1000) : 0; };
+
+  W.WKA.live = { Room, Mqtt, BROKERS, REVEAL_MS, MAX_PLAYERS };
+})(typeof window !== "undefined" ? window : globalThis);
 </script>
 <!-- Couche PRÉSENTATION -->
 <script>/* World Knowledge Academy — Interface, socle commun (couche PRÉSENTATION)
@@ -4442,7 +4726,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
   const TABS = [["accueil", "Accueil", "home"], ["entrainer", "Jouer", "play"], ["langues", "Langues", "lang"], ["monde", "Monde", "globe"], ["plus", "Plus", "more"]];
   const SECTION = r => {
     if (r.startsWith("pays-") || r === "comparer" || r === "fiches") return "monde";
-    if (r.startsWith("partie-")) return "multijoueur";
+    if (r.startsWith("partie-") || r.startsWith("direct-")) return "multijoueur";
     if (r.startsWith("situation")) return "situations";
     if (r.startsWith("langue")) return r;
     return r;
@@ -5365,7 +5649,7 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
   const UI = window.WKA.ui, M = window.WKA.multi, { store, app, root, esc, icon, toast, save, go } = UI;
   const S = () => store.s;
   UI.MODE_NAMES.multi = "À plusieurs";
-  const draft = { dom: "MIX", level: 0, count: 10, timer: 0 };
+  const draft = { dom: "MIX", level: 0, count: 10, timer: 30, live: true };
   const paste = {};   // texte en cours de saisie, par partie
 
   const fmtSecs = s => s < 60 ? s + " s" : Math.floor(s / 60) + " min " + String(s % 60).padStart(2, "0");
@@ -5392,18 +5676,20 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
   UI.views.multijoueur = function () {
     const games = Object.values(M.games(S())).filter(g => M.decode(g.code)).sort((a, b) => (b.last || b.created) - (a.last || a.created)).slice(0, 12);
     root.innerHTML = `<div class="wrap narrow"><div class="pagehead"><span class="eyebrow">Jouer à plusieurs</span><h1>Les mêmes questions pour tout le monde</h1>
-      <p>1. Une personne crée une partie et partage le code. 2. Chacun joue sur son téléphone, quand il veut : tout le monde a exactement les mêmes questions, dans le même ordre. 3. À la fin, chacun partage son code de score, et l'app affiche le classement.</p></div>
+      <p><b>En direct</b> : tout le monde joue en même temps, chacun sur son téléphone. Un chrono par question, on passe dès que tout le monde a répondu, et on voit après chaque question ce qu'ont répondu les autres et le classement.</p>
+      <p class="small muted"><b>Chacun à son rythme</b> : chacun joue quand il veut avec le même code, puis on compare les scores.</p></div>
       <div class="card stack" style="gap:12px"><h2>Rejoindre une partie</h2>
         <div class="row" style="align-items:flex-end"><label class="field" for="mjoin" style="flex:1 1 200px">Code reçu<input id="mjoin" class="mono" placeholder="Ex. : GEO-7K2M9Q" autocomplete="off" autocapitalize="characters" spellcheck="false" style="text-transform:uppercase;letter-spacing:.08em"></label>
         <button class="btn primary" data-act="mjoin">Rejoindre</button></div>
-        <span class="xs muted">Tu peux aussi coller tout le message reçu : l'app y trouve le code toute seule.</span></div>
+        <span class="xs muted">Tu peux aussi coller tout le message reçu : l'app y trouve le code toute seule. Si la partie n'est pas en direct, l'app te propose de la jouer à ton rythme.</span></div>
       <div class="card stack" style="gap:16px" id="mcreate"><h2>Créer une partie</h2>
+        <div class="seg"><button data-mlive="1" class="${draft.live ? "sel" : ""}">En direct (tous ensemble)</button><button data-mlive="0" class="${draft.live ? "" : "sel"}">Chacun à son rythme</button></div>
         <div class="stack"><span class="eyebrow">Thème</span><div class="row" style="gap:6px">${M.DOMAINS.map(d => `<button class="chip ${draft.dom === d.p ? "sel" : ""}" data-mdom="${d.p}">${esc(d.name)}</button>`).join("")}</div></div>
         <div class="stack"><span class="eyebrow">Difficulté</span><div class="seg">${M.LEVELS.map(([v, l]) => `<button data-mlevel="${v}" class="${draft.level === v ? "sel" : ""}">${esc(l)}</button>`).join("")}</div></div>
         <div class="row" style="gap:24px;align-items:flex-start">
           <div class="stack"><span class="eyebrow">Nombre de questions</span><div class="seg">${M.COUNTS.map(n => `<button data-mcount="${n}" class="${draft.count === n ? "sel" : ""}">${n}</button>`).join("")}</div></div>
-          <div class="stack"><span class="eyebrow">Chronomètre par question</span><div class="seg">${M.TIMERS.map(n => `<button data-mtimer="${n}" class="${draft.timer === n ? "sel" : ""}">${n ? n + " s" : "Sans"}</button>`).join("")}</div></div></div>
-        <div><button class="btn primary lg" data-act="mcreate">${icon("users")} Créer la partie et obtenir le code</button></div></div>
+          <div class="stack"><span class="eyebrow">Chronomètre par question</span><div class="seg">${M.TIMERS.filter(n => !draft.live || n).map(n => `<button data-mtimer="${n}" class="${draft.timer === n ? "sel" : ""}">${n ? n + " s" : "Sans"}</button>`).join("")}</div></div></div>
+        <div><button class="btn primary lg" data-act="mcreate">${icon("users")} ${draft.live ? "Créer la salle en direct" : "Créer la partie et obtenir le code"}</button></div></div>
       ${games.length ? `<div class="stack"><h2>Mes parties</h2>${games.map(g => { const d = M.decode(g.code), sc = Object.values(g.scores), me = sc.find(x => x.own);
         return `<a class="card link" href="#partie-${g.code}"><div class="row between"><b class="mono" style="font-size:1.1rem;letter-spacing:.06em">${g.code}</b><span class="chip">${sc.length} joueur${sc.length > 1 ? "s" : ""}</span></div>
           <span class="small muted">${esc(M.describe(d))}</span><span class="small">${me ? `Ton score : <b>${me.correct}/${me.total}</b> en ${fmtSecs(me.secs)}` : "Pas encore jouée"}</span></a>`; }).join("")}</div>` : ""}
@@ -5416,14 +5702,21 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
   UI.onData("mlevel", v => { draft.level = +v; rerender(); });
   UI.onData("mcount", v => { draft.count = +v; rerender(); });
   UI.onData("mtimer", v => { draft.timer = +v; rerender(); });
-  UI.on("mcreate", () => { const code = M.newCode(draft); M.game(S(), code); save(); go("partie-" + code); });
+  UI.onData("mlive", v => { draft.live = v === "1"; if (draft.live && !draft.timer) draft.timer = 30; rerender(); });
+  UI.on("mcreate", () => {
+    const code = M.newCode(Object.assign({}, draft, { timer: draft.live && !draft.timer ? 30 : draft.timer }));
+    M.game(S(), code); save();
+    if (draft.live) { UI.liveHost(code); go("direct-" + code); } else go("partie-" + code);
+  });
   UI.on("mjoin", () => {
     const el = document.getElementById("mjoin"), raw = el ? el.value : "";
     const code = M.normalize(raw);
     if (!code) { toast("Je ne trouve pas de code. Il ressemble à GEO-7K2M9Q : 3 lettres, un tiret, puis 6 caractères."); return; }
     if (!M.decode(code)) { toast(`Le code ${esc(code)} contient une faute de frappe. Vérifie-le avec la personne qui l'a envoyé.`); return; }
-    go("partie-" + code);
+    go("direct-" + code);
   });
+
+  UI.shareText = share; UI.copyText = copy;
 
   // ---------- Page d'une partie ----------
   function board(code, x) {
@@ -5509,6 +5802,188 @@ W.WKA.data.MAP = {"w":960,"h":470,"shapes":{"FJ":"M950,325L950.7,324.5L951.4,325
       <div class="row"><button class="btn sun" data-act="mshareres">Partager mon score</button><a class="btn" href="#partie-${esc(cfg.multiCode)}">Voir le classement</a></div></div>`;
   };
   UI.on("mshareres", () => { const r = app.result; if (r && r.multi) share(scoreText(r.multi.s), "Mon score"); });
+})();
+
+/* World Knowledge Academy — Écrans du jeu à plusieurs EN DIRECT (couche PRÉSENTATION)
+ * Salle d'attente, question avec chrono, révélation (bonne réponse, choix de chacun, points), classement final.
+ * Toute la logique réseau et le calcul des points sont dans WKA.live.
+ */
+(function () {
+  "use strict";
+  const UI = window.WKA.ui, M = window.WKA.multi, L = window.WKA.live, { store, app, root, esc, icon, toast, save, go, U, BY } = UI;
+  const S = () => store.s;
+  let room = null, tick = null;
+  const ss = { get(k) { try { return sessionStorage.getItem("wka:live:" + k); } catch (e) { return null; } }, set(k, v) { try { sessionStorage.setItem("wka:live:" + k, v); } catch (e) { } }, del(k) { try { sessionStorage.removeItem("wka:live:" + k); } catch (e) { } } };
+  const baseUrl = () => location.href.split("#")[0];
+  UI.liveInvite = g => `Viens jouer en direct avec moi sur World Knowledge Academy ! Partie ${g.code} (${M.describe(g).replace(/ · sans chronomètre/, "")}).\nOuvre ce lien : ${baseUrl()}#direct-${g.code}\nou tape le code ${g.code} dans « Jouer à plusieurs ».`;
+  const optLabel = (q, i) => q.optFlags ? `${U.flag(q.opts[i])} ${esc((BY[q.opts[i]] || {}).name || "")}` : esc(q.opts[i]);
+  const codeOf = r => M.normalize(r.slice(7));
+  const here = () => { const r = UI.route(); return r.startsWith("direct-") ? codeOf(r) : null; };
+
+  function stopTick() { if (tick) { clearInterval(tick); tick = null; } }
+  function startTick() {
+    stopTick();
+    tick = setInterval(() => {
+      if (!room || here() !== room.code) return stopTick();
+      const s = room.snap; if (!s) return;
+      const sec = room.secondsLeft();
+      const el = document.getElementById("lvsec"); if (el) el.textContent = Math.ceil(sec);
+      const bar = document.getElementById("lvbar"); if (bar && s.ph === "question") { const f = Math.max(0, Math.min(1, sec * 1000 / s.tm)); bar.style.width = (f * 100) + "%"; bar.classList.toggle("low", sec <= 5); }
+      const nx = document.getElementById("lvnext"); if (nx && s.ph === "reveal") nx.textContent = Math.ceil(sec);
+    }, 200);
+  }
+
+  function openRoom(code, host, name) {
+    if (room) room.leave();
+    const id = ss.get("id:" + code) || Math.random().toString(36).slice(2, 10);
+    ss.set("id:" + code, id); if (host) ss.set("host:" + code, "1");
+    room = new L.Room(code, { host, name, id, onchange: onChange });
+    room.saved = false;
+    room.open();
+  }
+  function onChange(r) {
+    if (r !== room) return;
+    const s = r.snap;
+    if (s && s.moved && !r.host) { // l'hôte a lancé une nouvelle partie : on suit
+      const to = s.moved, nm = r.name; r.leave(); room = null; ss.set("auto:" + to, nm); go("direct-" + to); return;
+    }
+    if (s && s.ph === "end" && !r.saved) { r.saved = true; saveResults(r); }
+    if (here() === r.code && !app.sess && !app.result && !app.custom) { draw(); }
+  }
+  // Les résultats rejoignent « Mes parties » (classement du mode « chacun à son rythme »).
+  function saveResults(r) {
+    const x = M.questions(r.code); if (!x) return;
+    r.snap.pl.forEach(p => M.addScore(S(), { code: r.code, name: p.nm, correct: p.ok, total: r.snap.n, secs: p.s, mask: p.mask, qh: x.qh }, p.id === r.id));
+    save();
+  }
+
+  // ---------- Écrans ----------
+  const wrap = h => `<div class="wrap narrow live">${h}</div>`;
+  const statusBar = () => room && room.status === "reconnecting" ? `<div class="notice">Connexion perdue, reconnexion en cours…</div>` : "";
+  function playersChips(s, withAns) {
+    return `<div class="row" style="gap:6px">${s.pl.map(p => `<span class="chip ${withAns && p.a ? "pill-good" : ""}" style="${p.on ? "" : "opacity:.45"}">${withAns && p.a ? "✓ " : ""}${esc(p.nm)}${p.id === s.host ? " · hôte" : ""}${p.id === room.id ? " (toi)" : ""}${p.on ? "" : " · parti"}</span>`).join("")}</div>`;
+  }
+  function ranking(s, gains) {
+    const list = s.pl.slice().sort((a, b) => b.sc - a.sc || a.s - b.s);
+    const medals = ["🥇", "🥈", "🥉"];
+    return `<div class="lv-rank">${list.map((p, i) => `<div class="lv-row ${p.id === room.id ? "me" : ""}"><span class="lv-pos">${medals[i] || i + 1}</span><b class="lv-nm">${esc(p.nm)}${p.id === room.id ? " (toi)" : ""}</b>
+      ${gains && gains[p.id] ? `<span class="lv-gain ${gains[p.id][1] ? "ok" : "ko"}">${gains[p.id][1] ? "+" + gains[p.id][1] : gains[p.id][0] === -1 ? "pas répondu" : "+0"}</span>` : ""}<span class="lv-sc mono">${p.sc} pts</span></div>`).join("")}</div>`;
+  }
+  function qHead(s, q) {
+    const cat = UI.E.CAT[q.cat] || { short: "" };
+    return `<div class="row between"><span class="mono small">Question ${s.qi + 1}/${s.n}</span><span class="chip"><span class="dot catmark"></span>${esc(cat.short)}</span></div>`;
+  }
+
+  function draw() {
+    const code = here(); if (!code) return;
+    const g = M.decode(code);
+    if (!g) { root.innerHTML = wrap(`<div class="card stack"><h1>Code introuvable</h1><p class="notice">Ce code de partie n'est pas valide (faute de frappe ?).</p><a class="btn" href="#multijoueur">Retour</a></div>`); return; }
+    if (!room || room.code !== code) return drawJoin(g);
+    const s = room.snap;
+    if (room.status === "connecting" || (!s && room.status !== "notfound" && room.status !== "nonet")) { root.innerHTML = wrap(`<div class="card stack" style="text-align:center;gap:10px"><span class="eyebrow">Partie ${g.code}</span><h2>Connexion à la salle…</h2><p class="muted small">Quelques secondes.</p></div>`); return; }
+    if (room.status === "notfound") { root.innerHTML = wrap(`<div class="card stack" style="gap:12px"><span class="eyebrow">Partie ${g.code}</span><h2>La salle n'est pas ouverte</h2>
+      <p>Personne n'accueille cette partie en direct en ce moment. La personne qui a créé la partie doit garder la page de la partie ouverte sur son téléphone.</p>
+      <div class="row"><button class="btn primary" data-act="lvretry">Réessayer</button><a class="btn" href="#partie-${g.code}">Jouer ce code chacun à son rythme</a></div></div>`); return; }
+    if (room.status === "nonet") { root.innerHTML = wrap(`<div class="card stack" style="gap:12px"><h2>Pas de connexion</h2><p>Le jeu en direct a besoin d'internet. Vérifie le Wi-Fi ou les données mobiles, puis réessaie.</p><div class="row"><button class="btn primary" data-act="lvretry">Réessayer</button><a class="btn" href="#partie-${g.code}">Jouer chacun à son rythme</a></div></div>`); return; }
+    if (s.ph === "closed") { root.innerHTML = wrap(`<div class="card stack" style="gap:12px"><h2>L'hôte a quitté la partie</h2><p class="muted">Si son téléphone s'est mis en veille, la partie reprendra dès qu'il rouvrira l'app.</p><a class="btn" href="#multijoueur">Retour à « Jouer à plusieurs »</a></div>`); return; }
+    const q = room.qs[Math.max(0, s.qi)];
+    if (s.ph === "lobby") return drawLobby(g, s);
+    if (s.ph === "question") return drawQuestion(g, s, q);
+    if (s.ph === "reveal") return drawReveal(g, s, q);
+    if (s.ph === "end") return drawEnd(g, s);
+  }
+
+  function drawJoin(g) {
+    const host = ss.get("host:" + g.code) === "1", auto = ss.get("auto:" + g.code);
+    const name = auto || S().profile.name || "";
+    if (auto || (host && name)) { ss.del("auto:" + g.code); openRoom(g.code, host, name); return draw(); }
+    root.innerHTML = wrap(`<div class="card hero stack" style="gap:10px"><span class="eyebrow">Partie en direct</span>
+        <div class="mono lv-code">${g.code}</div><p class="muted">${esc(M.describe(g))}</p></div>
+      <div class="card stack" style="gap:12px"><h2>${host ? "Ouvrir la salle" : "Entrer dans la salle"}</h2>
+        <div class="row" style="align-items:flex-end"><label class="field" for="lvname" style="flex:1 1 200px">Ton prénom (les autres le verront)<input id="lvname" value="${esc(name)}" maxlength="16" placeholder="Ex. : Adri" autocomplete="given-name"></label>
+        <button class="btn primary lg" data-act="lvjoin">${host ? "Ouvrir la salle" : "Entrer"}</button></div></div>`);
+    const el = document.getElementById("lvname"); if (el) el.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); UI.acts.lvjoin(); } });
+  }
+  function drawLobby(g, s) {
+    const isHost = room.host, hostName = (s.pl.find(p => p.id === s.host) || {}).nm || "l'hôte";
+    root.innerHTML = wrap(`${statusBar()}<div class="card hero stack" style="gap:10px"><span class="eyebrow">Salle d'attente · en direct</span>
+        <div class="mono lv-code">${g.code}</div><p class="muted">${esc(M.describe(g))}</p>
+        <div class="row"><button class="btn sun" data-act="lvinvite">${icon("users")} Inviter des amis</button><button class="btn" data-act="lvcopy">Copier le code</button></div></div>
+      <div class="card stack" style="gap:12px"><h2>${s.pl.length} joueur${s.pl.length > 1 ? "s" : ""} dans la salle</h2>${playersChips(s)}
+        ${isHost ? `<p class="muted small">Quand tout le monde est là, lance la partie. Garde l'app ouverte pendant le jeu : c'est ton téléphone qui mène la partie.</p>
+          <div><button class="btn primary lg" data-act="lvstart">Lancer la partie</button></div>`
+        : `<p class="muted">En attente : ${esc(hostName)} va lancer la partie.</p>`}</div>
+      <a class="btn ghost" href="#multijoueur">${icon("back")} Quitter la salle</a>`);
+    startTick();
+  }
+  function drawQuestion(g, s, q) {
+    const mine = room.mine[s.qi], answered = mine !== undefined;
+    const nAns = s.pl.filter(p => p.a && p.on).length, nOn = s.pl.filter(p => p.on).length;
+    const sec = room.secondsLeft();
+    root.innerHTML = wrap(`${statusBar()}<div class="lv-timer"><i id="lvbar" style="width:${Math.min(100, sec * 1000 / s.tm * 100)}%"></i></div>
+      <div class="row between"><span class="small muted">${nAns}/${nOn} ont répondu</span><span class="timer mono" aria-live="off"><span id="lvsec">${Math.ceil(sec)}</span> s</span></div>
+      <div class="card qcard cat-${q.cat}">${qHead(s, q)}<div class="qtext">${esc(q.q)}</div>${UI.promptHTML(q)}
+        <div class="opts ${q.optFlags || q.emojiOpts ? "two" : ""}">${q.opts.map((o, i) => `<button class="opt ${mine === i ? "sel" : ""}" data-lopt="${i}" ${answered ? "disabled" : ""}><span class="k">${"ABCD"[i]}</span>${q.optFlags ? `<span class="t flag">${U.flag(o)}</span>` : q.emojiOpts ? `<span class="t emo">${esc(o)}</span>` : `<span class="t">${esc(o)}</span>`}</button>`).join("")}</div>
+        ${answered ? `<div class="notice info">Réponse envoyée. On passe à la suite dès que tout le monde a répondu.</div>` : ""}</div>
+      <div class="stack" style="gap:6px"><span class="eyebrow">Qui a répondu</span>${playersChips(s, true)}</div>`);
+    startTick();
+  }
+  function drawReveal(g, s, q) {
+    const rv = s.rv || {}, me = rv[room.id], who = i => s.pl.filter(p => rv[p.id] && rv[p.id][0] === i);
+    const verdict = !me ? "" : me[0] === -1 ? `<div class="verdict ko">Temps écoulé</div>` : me[0] === q.ans ? `<div class="verdict ok">Bonne réponse ! <small>+${me[1]} points</small></div>` : `<div class="verdict ko">Pas cette fois.</div>`;
+    root.innerHTML = wrap(`${statusBar()}<div class="card qcard cat-${q.cat}">${qHead(s, q)}<div class="qtext">${esc(q.q)}</div>${UI.promptHTML(q)}
+        ${verdict}
+        <div class="opts">${q.opts.map((o, i) => { const w = who(i); return `<div class="opt ${i === q.ans ? "ok" : me && me[0] === i ? "ko" : ""}" style="flex-wrap:wrap"><span class="k">${"ABCD"[i]}</span><span class="t">${optLabel(q, i)}</span>
+          ${w.length ? `<span class="lv-who">${w.map(p => `<span class="chip">${esc(p.nm)}</span>`).join("")}</span>` : ""}</div>`; }).join("")}</div>
+        ${q.ex ? `<p class="small">${esc(q.ex)}</p>` : ""}</div>
+      <div class="card stack" style="gap:10px"><div class="row between"><h2>Classement</h2><span class="small muted">${s.qi + 1 < s.n ? "Question suivante" : "Résultats"} dans <b id="lvnext">${Math.ceil(room.secondsLeft())}</b> s</span></div>
+        ${ranking(s, rv)}
+        ${room.host ? `<div><button class="btn primary" data-act="lvnext">${s.qi + 1 < s.n ? "Question suivante" : "Voir les résultats"}</button></div>` : ""}</div>`);
+    startTick();
+  }
+  function drawEnd(g, s) {
+    const list = s.pl.slice().sort((a, b) => b.sc - a.sc || a.s - b.s), top = list.slice(0, 3);
+    const order = [1, 0, 2].filter(i => top[i]), hts = ["92px", "64px", "48px"];
+    const qs = room.qs, cols = qs.map((_, i) => i);
+    root.innerHTML = wrap(`<div class="card hero stack" style="gap:14px;text-align:center"><span class="eyebrow">Partie ${g.code} · terminée</span>
+        <h1>${list[0] ? (list[0].id === room.id ? "Bravo, tu gagnes !" : esc(list[0].nm) + " gagne !") : "Partie terminée"}</h1>
+        <div class="lv-podium">${order.map(i => `<div><b>${esc(top[i].nm)}</b><span class="mono small">${top[i].sc} pts</span><div class="lv-step" style="height:${hts[i]}">${["🥇", "🥈", "🥉"][i]}</div></div>`).join("")}</div></div>
+      <div class="card stack" style="gap:10px"><h2>Classement</h2>${ranking(s)}
+        <div style="overflow-x:auto"><table class="data"><thead><tr><th>Joueur</th><th class="n">Juste</th>${cols.map(i => `<th class="n">${i + 1}</th>`).join("")}</tr></thead><tbody>
+          ${list.map(p => `<tr><td class="nowrap">${esc(p.nm)}</td><td class="n">${p.ok}/${s.n}</td>${cols.map(i => `<td class="n" style="color:var(--${(p.mask >>> i) & 1 ? "good" : "bad"})">${(p.mask >>> i) & 1 ? "✓" : "✗"}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
+        <p class="xs muted">Points : 100 par bonne réponse, plus jusqu'à 100 de bonus selon la rapidité.</p></div>
+      <details class="corr"><summary><span style="flex:1">Revoir les ${qs.length} questions et réponses</span></summary><ol class="small" style="padding-left:20px;display:grid;gap:6px">${qs.map(q => `<li>${esc(q.q)}${q.flagPrompt ? " " + U.flag(q.flagPrompt) : ""} — <b>${optLabel(q, q.ans)}</b></li>`).join("")}</ol></details>
+      <div class="row">${room.host ? `<button class="btn primary lg" data-act="lvagain">Rejouer avec tout le monde</button>` : `<span class="muted small">Si l'hôte relance une partie, tu y entreras automatiquement.</span>`}<a class="btn ghost" href="#multijoueur">Retour</a></div>`);
+  }
+
+  // ---------- Actions ----------
+  UI.views["direct-*"] = () => draw();
+  UI.on("lvjoin", () => {
+    const code = here(), el = document.getElementById("lvname"), n = el ? el.value.trim() : "";
+    if (!n) { toast("Écris ton prénom pour que les autres te reconnaissent."); if (el) el.focus(); return; }
+    S().profile.name = n; save();
+    openRoom(code, ss.get("host:" + code) === "1", n); draw();
+  });
+  UI.on("lvretry", () => { if (room) { const c = room.code, h = room.host, n = room.name; openRoom(c, h, n); draw(); } });
+  UI.on("lvstart", () => { if (room && room.host) { if (room.snap.pl.length < 2 && !confirmSolo()) return; room.start(); } });
+  let soloWarned = false;
+  function confirmSolo() { if (soloWarned) return true; soloWarned = true; toast("Tu es seul dans la salle. Invite des amis, ou touche encore « Lancer la partie » pour jouer quand même.", 5000); return false; }
+  UI.on("lvnext", () => { if (room) room.next(); });
+  UI.onData("lopt", v => { if (room) room.answer(+v); });
+  UI.on("lvinvite", () => { const g = M.decode(here()); if (g) UI.shareText(UI.liveInvite(g), "Partie " + g.code); });
+  UI.on("lvcopy", () => { const c = here(); if (c) UI.copyText(c); });
+  UI.on("lvagain", () => {
+    if (!room || !room.host) return;
+    const g = room.game, nc = M.newCode({ dom: g.dom, level: g.level, count: g.count, timer: g.timer || 30 });
+    ss.set("host:" + nc, "1"); room.moveTo(nc);
+    const old = room; setTimeout(() => old.leave(), 1500); room = null;
+    go("direct-" + nc);
+  });
+  // Quitter la page de la partie = quitter la salle.
+  window.addEventListener("hashchange", () => { if (room && here() !== room.code) { if (!room.S || !room.S.moved) room.leave(); room = null; stopTick(); } });
+  window.addEventListener("pagehide", () => { if (room) room.leave(); });
+  UI.liveRoom = () => room;
+  UI.liveHost = code => ss.set("host:" + code, "1");
 })();
 
 /* World Knowledge Academy — Explorer le monde : carte interactive, fiches pays, parcours par continent, comparateur, fiches thématiques */
